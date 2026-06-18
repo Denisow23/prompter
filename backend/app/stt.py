@@ -1,0 +1,90 @@
+import asyncio, json, logging, time
+from typing import Awaitable, Callable
+import websockets
+from .config import settings
+
+logger = logging.getLogger(__name__)
+
+TranscriptCb = Callable[[str, bool], Awaitable[None]]
+
+class MockStt:
+    def __init__(self):
+        self.queue: asyncio.Queue[str] = asyncio.Queue()
+    async def push(self, text: str):
+        logger.info("mock stt enqueue: chars=%s text=%r", len(text), text[:200])
+        await self.queue.put(text)
+    async def run(self, cb: TranscriptCb):
+        logger.info("mock stt started")
+        while True:
+            text = await self.queue.get()
+            logger.info("mock stt emit: chars=%s", len(text))
+            await cb(text, True)
+
+class ToneStt:
+    async def run(self, cb: TranscriptCb):
+        logger.info("tone stt starting: rtmp_input_url=%s tone_ws_url=%s", settings.rtmp_input_url, settings.tone_ws_url)
+        ffmpeg = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-loglevel", "error", "-i", settings.rtmp_input_url,
+            "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        logger.info("ffmpeg started: pid=%s", ffmpeg.pid)
+        headers = {}
+        if settings.tone_auth_token:
+            headers["Authorization"] = f"Bearer {settings.tone_auth_token}"
+        try:
+            headers.update(json.loads(settings.tone_extra_headers or "{}"))
+        except json.JSONDecodeError:
+            logger.exception("invalid TONE_EXTRA_HEADERS JSON; continuing without extra headers")
+        logger.info("tone stt connecting: headers=%s", self._safe_header_names(headers))
+        async with websockets.connect(settings.tone_ws_url, additional_headers=headers) as ws:
+            logger.info("tone stt websocket connected")
+            sender = asyncio.create_task(self._send_audio(ws, ffmpeg))
+            receiver = asyncio.create_task(self._recv_text(ws, cb))
+            stderr_reader = asyncio.create_task(self._log_ffmpeg_stderr(ffmpeg))
+            done, pending = await asyncio.wait({sender, receiver, stderr_reader}, return_when=asyncio.FIRST_EXCEPTION)
+            for task in pending:
+                task.cancel()
+            for task in done:
+                task.result()
+
+    def _safe_header_names(self, headers: dict) -> list[str]:
+        return sorted(headers.keys())
+
+    async def _send_audio(self, ws, ffmpeg):
+        assert ffmpeg.stdout
+        total_bytes = 0
+        chunks = 0
+        last_log = time.monotonic()
+        while chunk := await ffmpeg.stdout.read(3200):
+            await ws.send(chunk)
+            total_bytes += len(chunk)
+            chunks += 1
+            now = time.monotonic()
+            if now - last_log >= 5:
+                logger.info("tone stt audio sent: chunks=%s bytes=%s ffmpeg_returncode=%s", chunks, total_bytes, ffmpeg.returncode)
+                last_log = now
+            await asyncio.sleep(0.02)
+        logger.warning("ffmpeg stdout ended: chunks=%s bytes=%s returncode=%s", chunks, total_bytes, ffmpeg.returncode)
+
+    async def _recv_text(self, ws, cb: TranscriptCb):
+        messages = 0
+        async for msg in ws:
+            messages += 1
+            logger.debug("tone stt raw message #%s: %r", messages, msg[:1000] if isinstance(msg, str) else f"<binary {len(msg)} bytes>")
+            try:
+                data = json.loads(msg) if isinstance(msg, str) else {"text": ""}
+            except json.JSONDecodeError:
+                logger.exception("tone stt non-json message: %r", msg[:1000])
+                continue
+            text = data.get("text") or data.get("transcript") or data.get("result", {}).get("text") or ""
+            is_final = bool(data.get("final", data.get("is_final", True)))
+            logger.info("tone stt message: number=%s final=%s text_chars=%s keys=%s", messages, is_final, len(text), sorted(data.keys()))
+            if text:
+                await cb(text, is_final)
+
+    async def _log_ffmpeg_stderr(self, ffmpeg):
+        assert ffmpeg.stderr
+        while line := await ffmpeg.stderr.readline():
+            logger.warning("ffmpeg: %s", line.decode(errors="replace").strip())
